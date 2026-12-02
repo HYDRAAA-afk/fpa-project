@@ -1,0 +1,20 @@
+account_code,account_name,account_type,pl_line,notes,flow
+4001,Product sales,Revenue,Revenue,Primary income stream,income
+4002,Service revenue,Revenue,Revenue,Consulting and maintenance,income
+4003,Subscription revenue,Revenue,Revenue,Recurring monthly fees,income
+4090,Other income,Revenue,Revenue,Miscellaneous,income
+5001,Raw materials,COGS,COGS,Direct production inputs,cost
+5002,Direct labour,COGS,COGS,Workers making the product,cost
+5003,Manufacturing overhead,COGS,COGS,Factory utilities,cost
+5004,Freight and delivery,COGS,COGS,Outbound logistics,cost
+6001,Salaries and wages,OpEx,OpEx,All non-direct staff,cost
+6002,Rent and facilities,OpEx,OpEx,Office lease,cost
+6003,Marketing and advertising,OpEx,OpEx,Campaigns and digital ads,cost
+6004,Software subscriptions,OpEx,OpEx,SaaS tools and licences,cost
+6005,Travel and entertainment,OpEx,OpEx,Business travel,cost
+6006,Professional services,OpEx,OpEx,Legal and audit,cost
+6007,Depreciation,OpEx,OpEx,Asset write-down,cost
+6090,Other operating expenses,OpEx,OpEx,Catch-all,cost
+7001,Interest expense,Non-op,Non-op,Loan interest payments,cost
+7002,Interest income,Non-op,Non-op,Returns on cash held,income
+7003,Tax expense,Non-op,Non-op,Corporate income tax,cost
