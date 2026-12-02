@@ -1,0 +1,9 @@
+# Normalise line endings in the repository.
+# Without this, a file edited on Windows (CRLF) and one saved by GitHub's
+# web editor (LF) show as entirely rewritten in every diff.
+* text=auto
+
+*.py   text eol=lf
+*.md   text eol=lf
+*.csv  text eol=lf
+*.txt  text eol=lf
