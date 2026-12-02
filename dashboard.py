@@ -25,6 +25,13 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import fpa_core as fc
+from rolling_budget import (
+    build_rolling_budget,
+    budget_in_force,
+    drift_report,
+)
+
 st.set_page_config(page_title="FP&A Dashboard", layout="wide")
 
 WEIGHTS = [1, 2, 3]  # weighted moving average weights, oldest -> newest
@@ -200,6 +207,36 @@ def pl_summary(df):
     }
 
 
+@st.cache_data
+def build_rolling(as_of, horizon, trend_window, growth_items):
+    """
+    Rolling budget for the horizon following `as_of`, using only actuals up
+    to that close. Delegates to rolling_budget.py so the dashboard and the
+    CLI cannot drift apart.
+
+    growth_items arrives as a tuple of (account_type, rate) pairs because
+    st.cache_data needs hashable arguments.
+    """
+    coa_l = fc.load_coa()
+    actuals_l = fc.load_actuals()
+    growth = {k: v for k, v in growth_items if v is not None}
+    budget_df, diagnostics = build_rolling_budget(
+        actuals_l, coa_l, as_of,
+        horizon=horizon, trend_window=trend_window, growth=growth,
+    )
+    return budget_df, diagnostics
+
+
+@st.cache_data
+def load_stored_versions():
+    """Version history written by rolling_budget.py, if it has been run."""
+    if not fc.ROLLING_BUDGET_PATH.exists():
+        return None
+    df = pd.read_csv(fc.ROLLING_BUDGET_PATH)
+    df["version_month"] = df["version_month"].astype(str)
+    return df
+
+
 def trend_table(df_merged, months):
     return pd.DataFrame([{**pl_summary(df_merged[df_merged['month'] == m]), 'month': m} for m in months])
 
@@ -250,7 +287,7 @@ years = sorted({m[:4] for m in all_months})
 # --------------------------------------------------------------- sidebar --
 
 st.sidebar.title("FP&A Dashboard")
-page = st.sidebar.radio("View", ["P&L Statement", "Budget vs Actuals", "Forecast", "Scenario", "Backtest"])
+page = st.sidebar.radio("View", ["P&L Statement", "Budget vs Actuals", "Rolling Budget", "Forecast", "Scenario", "Backtest"])
 st.sidebar.caption(f"Actuals: {all_months[0]} to {all_months[-1]}")
 st.sidebar.caption(f"Forecast: {forecast_months[0]} to {forecast_months[-1]}")
 
@@ -578,7 +615,7 @@ elif page == "Scenario":
 
 # ------------------------------------------------------- Backtest page ----
 
-else:
+elif page == "Backtest":
     st.title("Forecast Accuracy Backtest")
     st.caption(
         f"One-step-ahead backtest: for each month from {backtest_months[0]} to "
@@ -702,3 +739,181 @@ else:
     fig8.add_trace(go.Scatter(x=x, y=y_forecast, mode='lines+markers', name='Backtested Forecast', line=dict(dash='dash')))
     fig8.update_layout(yaxis_title="Amount ($)", xaxis_title="Month", title=f"{detail_choice} — Actual vs Backtested Forecast")
     st.plotly_chart(fig8, use_container_width=True)
+
+
+# ------------------------------------------------- Rolling Budget page ----
+
+elif page == "Rolling Budget":
+    st.title("Rolling Budget")
+    st.caption(
+        "A static annual budget is set once and goes stale. A rolling budget keeps a "
+        "fixed forward horizon, re-budgeted at every close, so the planning window "
+        "never shrinks."
+    )
+
+    ctrl1, ctrl2, ctrl3 = st.columns([2, 1, 1])
+    as_of = ctrl1.selectbox(
+        "Roll from close of", all_months, index=len(all_months) - 1, key="rb_asof",
+        help="Only actuals up to and including this month are used.",
+    )
+    horizon = ctrl2.slider("Horizon (months)", 6, 24, 12, key="rb_horizon")
+    trend_window = ctrl3.slider("Trend window", 12, 60, 36, step=6, key="rb_window",
+                                help="Months of history behind the trend fit.")
+
+    st.markdown("**Growth targets** — override the fitted trend with a management assumption. Leave at 0 to use the trend.")
+    g1, g2, g3 = st.columns(3)
+    g_rev = g1.slider("Revenue %/yr", -20, 30, 0, key="rb_g_rev") / 100
+    g_cogs = g2.slider("COGS %/yr", -20, 30, 0, key="rb_g_cogs") / 100
+    g_opex = g3.slider("OpEx %/yr", -20, 30, 0, key="rb_g_opex") / 100
+
+    growth_items = tuple(
+        (t, r) for t, r in
+        (("Revenue", g_rev), ("COGS", g_cogs), ("OpEx", g_opex))
+        if r != 0
+    )
+
+    rb, rb_diag = build_rolling(as_of, horizon, trend_window, growth_items)
+    rb_m = fc.attach_coa(rb, coa)
+    rb_months = sorted(rb_m["month"].unique())
+    rb_pl = fc.pl_by_month(rb_m, rb_months)
+
+    # --- headline numbers ---
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Horizon revenue", f"${rb_pl['revenue'].sum():,.0f}")
+    k2.metric("Horizon net income", f"${rb_pl['net_income'].sum():,.0f}")
+    k3.metric("Gross margin", f"{rb_pl['gross_profit'].sum() / rb_pl['revenue'].sum() * 100:.1f}%")
+    k4.metric("Net margin", f"{rb_pl['net_income'].sum() / rb_pl['revenue'].sum() * 100:.1f}%")
+
+    # --- history + horizon chart ---
+    rb_metric = st.selectbox(
+        "Metric to chart", ["revenue", "gross_profit", "ebit", "net_income"],
+        format_func=lambda m: m.replace("_", " ").title(), key="rb_metric",
+    )
+
+    hist_months = [m for m in all_months if m <= as_of][-24:]
+    hist = trend_table(actuals_m, hist_months)
+
+    figrb = go.Figure()
+    figrb.add_trace(go.Scatter(
+        x=hist["month"], y=hist[rb_metric],
+        mode="lines+markers", name="Actual",
+    ))
+    bridge_x = [hist["month"].iloc[-1]] + list(rb_pl["month"])
+    bridge_y = [hist[rb_metric].iloc[-1]] + list(rb_pl[rb_metric])
+    figrb.add_trace(go.Scatter(
+        x=bridge_x, y=bridge_y, mode="lines+markers",
+        name="Rolling budget", line=dict(dash="dash"),
+    ))
+    figrb.update_layout(
+        yaxis_title="Amount ($)", xaxis_title="Month",
+        title=f"{rb_metric.replace('_', ' ').title()} — actuals through {as_of}, budgeted {horizon} months forward",
+    )
+    st.plotly_chart(figrb, use_container_width=True)
+
+    # --- P&L rollup ---
+    st.subheader("P&L Rollup — Budget Horizon")
+    rb_tbl = rb_pl[["month", "revenue", "cogs", "gross_profit", "opex", "ebit", "non_op", "net_income"]].rename(
+        columns={
+            "month": "Month", "revenue": "Revenue", "cogs": "COGS",
+            "gross_profit": "Gross Profit", "opex": "OpEx", "ebit": "EBIT",
+            "non_op": "Non-op", "net_income": "Net Income",
+        }
+    )
+    rb_tbl = fmt_currency(rb_tbl, ["Revenue", "COGS", "Gross Profit", "OpEx", "EBIT", "Non-op", "Net Income"])
+    st.dataframe(rb_tbl, use_container_width=True, hide_index=True)
+
+    # --- seasonality ---
+    st.subheader("Seasonality Detected")
+    st.caption(
+        "Seasonal indices come from a 2x12 centred moving average of each account's "
+        "history. Spread is the gap between the strongest and weakest month."
+    )
+    seas = rb_diag.sort_values("seasonal_spread", ascending=False).head(10).copy()
+    seas = seas.merge(coa[["account_code", "account_name"]], on="account_code")
+    seas["Peak"] = seas["peak_month"].map(lambda m: pd.Period(f"2024-{int(m):02d}").strftime("%b"))
+    seas["Trough"] = seas["trough_month"].map(lambda m: pd.Period(f"2024-{int(m):02d}").strftime("%b"))
+    seas_show = seas[["account_name", "account_type", "seasonal_spread", "Peak", "Trough", "basis"]].rename(
+        columns={
+            "account_name": "Account", "account_type": "Type",
+            "seasonal_spread": "Spread", "basis": "Projection basis",
+        }
+    )
+    st.dataframe(seas_show, use_container_width=True, hide_index=True)
+
+    # --- version history: drift and accuracy ---
+    stored = load_stored_versions()
+    if stored is None or stored["version_month"].nunique() < 2:
+        st.info(
+            "Only one budget version is stored, so there is no drift to measure yet. "
+            "Run `python rolling_budget.py --backfill 6` to build a version history "
+            "from past closes."
+        )
+    else:
+        st.subheader("Budget Drift Across Versions")
+        st.caption(
+            "Each roll is version-stamped, so the same target month can be compared "
+            "as it was budgeted at successive closes. Cost lines creeping up, or "
+            "revenue targets quietly falling, is how sandbagging shows in the numbers."
+        )
+
+        drift = drift_report(stored, coa)
+        drift_lines = drift[drift["pl_line"].isin(["Revenue", "COGS", "OpEx"])]
+
+        figd = px.line(
+            drift_lines, x="target_month", y="drift_pct", color="pl_line", markers=True,
+            labels={"target_month": "Target month", "drift_pct": "Drift %", "pl_line": "P&L line"},
+            title="Change from the first budgeted view of a month to the latest",
+        )
+        figd.add_hline(y=0, line_dash="dot", opacity=0.4)
+        st.plotly_chart(figd, use_container_width=True)
+
+        drift_show = drift_lines[
+            ["target_month", "pl_line", "first_version", "first_budget",
+             "latest_version", "latest_budget", "drift", "drift_pct", "revisions"]
+        ].rename(columns={
+            "target_month": "Month", "pl_line": "Line", "first_version": "First set",
+            "first_budget": "First budget", "latest_version": "Latest set",
+            "latest_budget": "Latest budget", "drift": "Drift",
+            "drift_pct": "Drift %", "revisions": "Revisions",
+        })
+        drift_show["Drift %"] = drift_show["Drift %"].map(lambda v: f"{v:.1f}%")
+        drift_show = fmt_currency(drift_show, ["First budget", "Latest budget", "Drift"])
+        st.dataframe(drift_show, use_container_width=True, hide_index=True)
+
+        # --- accuracy against the budget in force ---
+        in_force = budget_in_force(stored)
+        acc = actuals.merge(in_force, on=["account_code", "month"], suffixes=("_actual", "_budget"))
+        if not acc.empty:
+            st.subheader("Accuracy — Actuals vs the Budget In Force")
+            st.caption(
+                "Each month is measured against the newest version published before it "
+                "began. Comparing against a budget rolled after the fact would be "
+                "marking your own homework."
+            )
+            acc_m = fc.attach_coa(acc.rename(columns={"amount_actual": "amount"}), coa)
+            acc_m["amount_budget"] = acc["amount_budget"].values
+
+            rows = []
+            for m in sorted(acc_m["month"].unique()):
+                blk = acc_m[acc_m["month"] == m]
+                b = fc.pl_rollup(blk, amount_col="amount_budget")
+                a = fc.pl_rollup(blk, amount_col="amount")
+                rows.append({
+                    "Month": m,
+                    "Set at": blk["version_month"].iloc[0],
+                    "Budget revenue": b["revenue"],
+                    "Actual revenue": a["revenue"],
+                    "Variance": a["revenue"] - b["revenue"],
+                    "Error %": abs((b["revenue"] - a["revenue"]) / a["revenue"] * 100) if a["revenue"] else 0,
+                })
+            acc_tbl = pd.DataFrame(rows)
+            mape = acc_tbl["Error %"].mean()
+
+            m1, m2 = st.columns(2)
+            m1.metric("Revenue MAPE", f"{mape:.2f}%",
+                      help="Mean absolute percentage error of the budget in force.")
+            m2.metric("Months measured", len(acc_tbl))
+
+            acc_tbl["Error %"] = acc_tbl["Error %"].map(lambda v: f"{v:.1f}%")
+            acc_tbl = fmt_currency(acc_tbl, ["Budget revenue", "Actual revenue", "Variance"])
+            st.dataframe(acc_tbl, use_container_width=True, hide_index=True)
